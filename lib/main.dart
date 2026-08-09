@@ -728,6 +728,7 @@ class TransactionsScreen extends ConsumerStatefulWidget {
 class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
   final FirestoreService _firestoreService = FirestoreService();
   final TextEditingController _searchController = TextEditingController();
+  late final Stream<List<TransactionModel>> _transactionsStream;
 
   String get currencySymbol => _currencySymbol(ref.read(currencyPreferenceProvider));
   String _transactionSearchQuery = '';
@@ -865,14 +866,8 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
   @override
   void initState() {
     super.initState();
+    _transactionsStream = _firestoreService.getTransactionsStream();
     _hydrateTransactionsOnStartup();
-    _searchController.addListener(() {
-      final currentQuery = _searchController.text;
-      if (_transactionSearchQuery == currentQuery || !mounted) return;
-      setState(() {
-        _transactionSearchQuery = currentQuery;
-      });
-    });
   }
 
   Future<void> _hydrateTransactionsOnStartup() async {
@@ -892,30 +887,28 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
     final minAmountFilter = double.tryParse(query);
 
     return transactions.where((tx) {
-      final merchantName =
-          tx['merchant']?.toString() ?? tx['merchantName']?.toString() ?? '';
-      final storedCategory = tx['category']?.toString();
-      final effectiveCategory = _normalizeCategoryLabel(
-        storedCategory == null || storedCategory.trim().isEmpty
-            ? getSmartCategory(merchantName).name
-            : storedCategory,
-      );
-      final amount = (tx['amount'] as num?)?.toDouble() ?? 0.0;
+      final merchantName = (tx['merchant'] ?? tx['merchantName'] ?? '').toString().toLowerCase();
+      final storedCategory = (tx['category'] ?? '').toString().toLowerCase();
 
-      // 1) Apply the active category chip filter first.
-      if (_selectedCategoryFilter != 'All' &&
-          effectiveCategory != _selectedCategoryFilter) {
-        return false;
+      // Auto-detect category for additional matching
+      final smartCat = getSmartCategory(merchantName).name.toLowerCase();
+
+      // 1) Apply the active category chip filter first (if implemented).
+      if (_selectedCategoryFilter != 'All') {
+         final currentTxCat = _normalizeCategoryLabel(tx['category']?.toString() ?? getSmartCategory(tx['merchant']?.toString() ?? '').name);
+         if (currentTxCat != _selectedCategoryFilter) return false;
       }
 
-      // 2) Apply the free-text search / amount filter (if any).
+      // 2) If no search query, everything passes the category check.
       if (query.isEmpty) return true;
 
-      final merchantMatch = merchantName.toLowerCase().contains(query);
-      final categoryMatch = effectiveCategory.toLowerCase().contains(query);
-      final amountMatch = minAmountFilter != null && amount >= minAmountFilter;
+      // 3) Apply robust multi-field matching
+      final merchantMatch = merchantName.contains(query);
+      final categoryMatch = storedCategory.contains(query);
+      final smartMatch = smartCat.contains(query);
+      final amountMatch = minAmountFilter != null && ((tx['amount'] as num?)?.toDouble() ?? 0.0) >= minAmountFilter;
 
-      return merchantMatch || categoryMatch || amountMatch;
+      return merchantMatch || categoryMatch || smartMatch || amountMatch;
     }).toList();
   }
 
@@ -1916,7 +1909,7 @@ ${dataReport.toString()}
     final textColor = isDarkMode ? Colors.white : Colors.black87;
 
     return StreamBuilder<List<TransactionModel>>(
-      stream: _firestoreService.getTransactionsStream(),
+      stream: _transactionsStream,
       builder: (context, snapshot) {
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const Scaffold(body: Center(child: CircularProgressIndicator()));
@@ -1977,8 +1970,9 @@ ${dataReport.toString()}
             ],
           ),
           body: SingleChildScrollView(
-              child: Column(
-            children: [
+            key: const PageStorageKey('dashboard_scroll_view'),
+            child: Column(
+              children: [
               Container(
                 width: double.infinity,
                 margin: const EdgeInsets.all(16),
@@ -2331,6 +2325,38 @@ ${dataReport.toString()}
                   ],
                 ),
               ),
+              if (availableCategories.length > 1)
+                Padding(
+                  padding: const EdgeInsets.only(bottom: 8.0),
+                  child: SingleChildScrollView(
+                    scrollDirection: Axis.horizontal,
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Row(
+                      children: availableCategories.map((cat) {
+                        final isSelected = _selectedCategoryFilter == cat;
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 8.0),
+                          child: ChoiceChip(
+                            label: Text(cat),
+                            selected: isSelected,
+                            onSelected: (val) {
+                              setState(() {
+                                _selectedCategoryFilter = val ? cat : 'All';
+                              });
+                            },
+                            selectedColor: Theme.of(context).colorScheme.primaryContainer,
+                            labelStyle: TextStyle(
+                              color: isSelected
+                                ? Theme.of(context).colorScheme.primary
+                                : Theme.of(context).colorScheme.onSurface,
+                              fontWeight: isSelected ? FontWeight.bold : FontWeight.normal,
+                            ),
+                          ),
+                        );
+                      }).toList(),
+                    ),
+                  ),
+                ),
               Padding(
                 padding: const EdgeInsets.symmetric(
                   horizontal: 16.0,
@@ -2338,6 +2364,11 @@ ${dataReport.toString()}
                 ),
                 child: TextField(
                   controller: _searchController,
+                  onChanged: (value) {
+                    setState(() {
+                      _transactionSearchQuery = value;
+                    });
+                  },
                   textInputAction: TextInputAction.search,
                   decoration: InputDecoration(
                     hintText: 'Search by category, merchant, or amount...',
@@ -3366,7 +3397,8 @@ TransactionCategory getSmartCategory(String merchantName) {
       name.contains('food') ||
       name.contains('mcdonald') ||
       name.contains('kfc') ||
-      name.contains('dominos')) {
+      name.contains('dominos') ||
+      name.contains('groceries')) {
     return TransactionCategory(
       name: 'Food',
       icon: Icons.fastfood_rounded,
