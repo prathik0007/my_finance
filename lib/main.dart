@@ -2284,9 +2284,11 @@ ${dataReport.toString()}
                 ),
               ),
               Padding(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 16.0,
-                  vertical: 8.0,
+                padding: const EdgeInsets.only(
+                  left: 16.0,
+                  top: 12.0,
+                  right: 80.0, // Shifted left to avoid FABs
+                  bottom: 12.0,
                 ),
                 child: Row(
                   mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -2294,14 +2296,18 @@ ${dataReport.toString()}
                     Text(
                       'Recent Transactions',
                       style: TextStyle(
-                        fontSize: 18,
+                        fontSize: 20,
                         fontWeight: FontWeight.bold,
                         color: textColor,
                       ),
                     ),
                     Row(
+                      mainAxisSize: MainAxisSize.min,
                       children: [
                         IconButton(
+                          constraints: const BoxConstraints(),
+                          padding: const EdgeInsets.symmetric(horizontal: 8.0),
+                          iconSize: 28,
                           icon: const Icon(
                             Icons.table_view_rounded,
                             color: Colors.green,
@@ -2310,6 +2316,9 @@ ${dataReport.toString()}
                           onPressed: _exportToCSV,
                         ),
                         IconButton(
+                          constraints: const BoxConstraints(),
+                          padding: const EdgeInsets.symmetric(horizontal: 8.0),
+                          iconSize: 28,
                           icon: const Icon(
                             Icons.picture_as_pdf_rounded,
                             color: Colors.redAccent,
