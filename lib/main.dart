@@ -177,42 +177,27 @@ class _AuthScreenState extends State<AuthScreen> {
 class TransactionNotifier extends Notifier<List<Map<String, dynamic>>> {
   static const String _savedTransactionsKey = 'saved_transactions';
   bool _hasHydrated = false;
+  final FirestoreService _firestoreService = FirestoreService();
 
   @override
   List<Map<String, dynamic>> build() {
     _loadDataFromLocal();
-    return [
-      {
-        "id": "seed_starbucks_180_today",
-        "merchant": "Starbucks Coffee",
-        "amount": 180.00,
-        "date": "Today",
-      },
-      {
-        "id": "seed_netflix_649_yesterday",
-        "merchant": "Netflix Subscription",
-        "amount": 649.00,
-        "date": "Yesterday",
-      },
-      {
-        "id": "seed_electric_2450_24june",
-        "merchant": "Electric Bill",
-        "amount": 2450.00,
-        "date": "24 June",
-      },
-      {
-        "id": "seed_zomato_420_22june",
-        "merchant": "Zomato Delivery",
-        "amount": 420.00,
-        "date": "22 June",
-      },
-      {
-        "id": "seed_petrol_1000_21june",
-        "merchant": "Petrol Pump",
-        "amount": 1000.00,
-        "date": "21 June",
-      },
-    ];
+    _listenToFirestore();
+    return [];
+  }
+
+  void _listenToFirestore() {
+    _firestoreService.getTransactionsStream().listen((models) {
+      state = models.map((tx) => {
+        'id': tx.id,
+        'merchant': tx.merchant,
+        'amount': tx.amount,
+        'category': tx.category,
+        'date': tx.date.toString(),
+        'isIncome': tx.isIncome,
+      }).toList();
+      _saveDataToLocal();
+    });
   }
 
   Future<void> hydrateFromLocal() async {
@@ -459,6 +444,7 @@ const Map<String, double> _defaultCategoryBudgets = {
   'Transport': 3000.0,
   'Entertainment': 4000.0,
   'Shopping': 6000.0,
+  'Misc': 2000.0,
 };
 
 const double _defaultMonthlyBudgetCap = 0.0;
@@ -743,18 +729,23 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
   String _normalizeCategoryLabel(String category) {
     final normalized = category.trim().toLowerCase();
 
+    // Standardize naming conventions and fix common accent issues
+    if (normalized == 'cafe' || normalized == 'café') {
+      return 'Café';
+    }
+
     switch (normalized) {
       case 'food':
         return 'Food';
-      case 'cafe':
-      case 'café':
-        return 'Café';
       case 'transport':
         return 'Transport';
       case 'entertainment':
         return 'Entertainment';
       case 'shopping':
         return 'Shopping';
+      case 'misc':
+      case 'other':
+        return 'Misc';
       default:
         return category.trim();
     }
@@ -775,7 +766,8 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
   }
 
   void _recordTransaction(String merchant, double amount, {String? category, bool isIncome = false}) {
-    _firestoreService.addTransaction(merchant, amount, category ?? 'Misc', isIncome: isIncome);
+    final effectiveCategory = category ?? getSmartCategory(merchant).name;
+    _firestoreService.addTransaction(merchant, amount, effectiveCategory, isIncome: isIncome);
   }
 
   void _showSmartPasteDialog() {
@@ -893,22 +885,34 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
       // Auto-detect category for additional matching
       final smartCat = getSmartCategory(merchantName).name.toLowerCase();
 
-      // 1) Apply the active category chip filter first (if implemented).
+      // Get the normalized display category name
+      final displayCat = _normalizeCategoryLabel(tx['category']?.toString() ?? getSmartCategory(tx['merchant']?.toString() ?? '').name).toLowerCase();
+
+      // 1) Apply the active category chip filter first.
       if (_selectedCategoryFilter != 'All') {
-         final currentTxCat = _normalizeCategoryLabel(tx['category']?.toString() ?? getSmartCategory(tx['merchant']?.toString() ?? '').name);
-         if (currentTxCat != _selectedCategoryFilter) return false;
+         if (displayCat != _selectedCategoryFilter.toLowerCase()) return false;
       }
 
-      // 2) If no search query, everything passes the category check.
+      // 2) If no search query, everything that passed the chip filter stays.
       if (query.isEmpty) return true;
 
       // 3) Apply robust multi-field matching
       final merchantMatch = merchantName.contains(query);
       final categoryMatch = storedCategory.contains(query);
       final smartMatch = smartCat.contains(query);
-      final amountMatch = minAmountFilter != null && ((tx['amount'] as num?)?.toDouble() ?? 0.0) >= minAmountFilter;
+      final displayMatch = displayCat.contains(query);
 
-      return merchantMatch || categoryMatch || smartMatch || amountMatch;
+      // Also match against amount if the user typed a number
+      final amountValue = (tx['amount'] as num?)?.toDouble() ?? 0.0;
+      final amountMatch = minAmountFilter != null && amountValue >= minAmountFilter;
+
+      final isMatch = merchantMatch || categoryMatch || smartMatch || displayMatch || amountMatch;
+
+      if (query == 'food') {
+        debugPrint('Filtering: $merchantName | Stored: $storedCategory | Smart: $smartCat | Display: $displayCat | Match: $isMatch');
+      }
+
+      return isMatch;
     }).toList();
   }
 
@@ -933,17 +937,22 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
     return <String>['All', ...ordered];
   }
 
-  double _getCategoryTotal(String categoryName) {
+  double _getCategoryTotal(String categoryName, List<Map<String, dynamic>> transactions) {
     double total = 0.0;
-    final transactions = ref.watch(transactionProvider);
+    // Normalize both target and source to ensure "cafe" matches "Café"
+    final targetCat = _normalizeCategoryLabel(categoryName).toLowerCase();
 
     for (final tx in transactions) {
-      final merchant = tx['merchant'] ?? '';
+      final merchant = tx['merchant']?.toString() ?? '';
       final storedCategory = tx['category']?.toString();
-      final catName = _normalizeCategoryLabel(
-        storedCategory ?? getSmartCategory(merchant.toString()).name,
-      );
-      if (catName == categoryName) {
+
+      final currentTxCat = _normalizeCategoryLabel(
+        storedCategory == null || storedCategory.trim().isEmpty
+            ? getSmartCategory(merchant).name
+            : storedCategory,
+      ).toLowerCase();
+
+      if (currentTxCat == targetCat) {
         final amt = tx['amount'] ?? 0;
         total += (amt is num) ? amt.toDouble() : 0.0;
       }
@@ -1064,12 +1073,11 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
     }
   }
 
-  List<PieChartSectionData> getShowingSections() {
-    final transactions = ref.watch(transactionProvider);
+  List<PieChartSectionData> getShowingSections(List<Map<String, dynamic>> transactions) {
     final List<CachedTransaction> cached = transactions
         .map(
           (tx) => CachedTransaction(
-            id: '${tx['date']}_${tx['merchant']}_${tx['amount']}',
+            id: tx['id']?.toString() ?? '',
             merchantName:
                 tx['merchant']?.toString() ??
                 tx['merchantName']?.toString() ??
@@ -1108,7 +1116,7 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
     );
   }
 
-  Widget _buildExpenseTrendChart(Color cardColor, Color textColor, bool isDarkMode) {
+  Widget _buildExpenseTrendChart(Color cardColor, Color textColor, bool isDarkMode, List<Map<String, dynamic>> transactions) {
     return Card(
       color: cardColor,
       margin: const EdgeInsets.symmetric(horizontal: 16.0, vertical: 8.0),
@@ -1147,7 +1155,7 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
                       sectionsSpace: 3,
                       centerSpaceRadius: 42,
                       startDegreeOffset: -90,
-                      sections: getShowingSections(),
+                      sections: getShowingSections(transactions),
                     ),
                     swapAnimationDuration: const Duration(milliseconds: 650),
                     swapAnimationCurve: Curves.easeOutCubic,
@@ -1196,13 +1204,14 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
     Map<String, double> categoryBudgets,
     String currencyCode,
     bool isDarkMode,
+    List<Map<String, dynamic>> transactions,
   ) {
     final Map<String, double> spentByCategory = {};
     double totalSpent = 0.0;
     double totalBudget = 0.0;
 
     categoryBudgets.forEach((category, budget) {
-      final spent = _getCategoryTotal(category);
+      final spent = _getCategoryTotal(category, transactions);
       spentByCategory[category] = spent;
       totalSpent += spent;
       totalBudget += budget;
@@ -1310,8 +1319,9 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
     double budget,
     String currencyCode,
     bool isDarkMode,
+    List<Map<String, dynamic>> transactions,
   ) {
-    final spent = _getCategoryTotal(category);
+    final spent = _getCategoryTotal(category, transactions);
     final percent = budget > 0 ? (spent / budget) : 0.0;
     final visualPercent = percent > 1.0 ? 1.0 : percent;
     final Color textColor = isDarkMode ? Colors.white : Colors.black87;
@@ -1381,7 +1391,7 @@ class _TransactionsScreenState extends ConsumerState<TransactionsScreen> {
       final dataReport = StringBuffer();
 
       categoryBudgets.forEach((category, budget) {
-        final spent = _getCategoryTotal(category);
+        final spent = _getCategoryTotal(category, transactions);
         final convertedSpent = _convertFromInr(spent, currencyCode);
         final convertedBudget = _convertFromInr(budget, currencyCode);
         dataReport.writeln(
@@ -1598,10 +1608,11 @@ ${dataReport.toString()}
         if (!mounted) return;
         final categoryBudgets = ref.read(budgetLimitsProvider);
         if (categoryBudgets.containsKey(category)) {
+          final transactions = ref.read(transactionProvider);
           final currencyCode = ref.read(currencyPreferenceProvider);
           final symbol = _currencySymbol(currencyCode);
           final categoryBudgetLimit = categoryBudgets[category]!;
-          final updatedCategorySpent = _getCategoryTotal(category);
+          final updatedCategorySpent = _getCategoryTotal(category, transactions);
           final convertedSpent = _convertFromInr(
             updatedCategorySpent,
             currencyCode,
@@ -1795,42 +1806,72 @@ ${dataReport.toString()}
   void _showAddTransactionDialog({bool isIncome = false}) {
     final merchantController = TextEditingController();
     final amountController = TextEditingController();
+    String? selectedCategory;
+
+    final categories = _defaultCategoryBudgets.keys.toList();
 
     showDialog(
       context: context,
-      builder: (ctx) => AlertDialog(
-        title: Text(isIncome ? 'Add New Income' : 'Add New Expense'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(
-              controller: merchantController,
-              decoration: const InputDecoration(labelText: 'Source/Merchant'),
+      builder: (ctx) => StatefulBuilder(
+        builder: (context, setDialogState) => AlertDialog(
+          title: Text(isIncome ? 'Add New Income' : 'Add New Expense'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              TextField(
+                controller: merchantController,
+                decoration: const InputDecoration(labelText: 'Source/Merchant'),
+                onChanged: (val) {
+                  // Auto-suggest category if user hasn't picked one
+                  if (selectedCategory == null || selectedCategory == 'Misc') {
+                    final smart = getSmartCategory(val).name;
+                    if (categories.contains(smart)) {
+                      setDialogState(() => selectedCategory = smart);
+                    }
+                  }
+                },
+              ),
+              TextField(
+                controller: amountController,
+                decoration: InputDecoration(labelText: 'Amount ($currencySymbol)'),
+                keyboardType: TextInputType.number,
+              ),
+              const SizedBox(height: 16),
+              DropdownButtonFormField<String>(
+                value: selectedCategory ?? (isIncome ? null : 'Misc'),
+                hint: const Text('Select Category'),
+                items: categories.map((cat) => DropdownMenuItem(value: cat, child: Text(cat))).toList(),
+                onChanged: (val) => setDialogState(() => selectedCategory = val),
+                decoration: const InputDecoration(
+                  labelText: 'Category',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('Cancel'),
             ),
-            TextField(
-              controller: amountController,
-              decoration: InputDecoration(labelText: 'Amount ($currencySymbol)'),
-              keyboardType: TextInputType.number,
+            ElevatedButton(
+              onPressed: () {
+                if (merchantController.text.isNotEmpty &&
+                    amountController.text.isNotEmpty) {
+                  final amt = double.tryParse(amountController.text) ?? 0.0;
+                  _recordTransaction(
+                    merchantController.text,
+                    amt,
+                    category: selectedCategory,
+                    isIncome: isIncome,
+                  );
+                  Navigator.pop(ctx);
+                }
+              },
+              child: const Text('Add'),
             ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx),
-            child: const Text('Cancel'),
-          ),
-          ElevatedButton(
-            onPressed: () {
-              if (merchantController.text.isNotEmpty &&
-                  amountController.text.isNotEmpty) {
-                final amt = double.tryParse(amountController.text) ?? 0.0;
-                _recordTransaction(merchantController.text, amt, isIncome: isIncome);
-                Navigator.pop(ctx);
-              }
-            },
-            child: const Text('Add'),
-          ),
-        ],
       ),
     );
   }
@@ -1911,6 +1952,29 @@ ${dataReport.toString()}
     return StreamBuilder<List<TransactionModel>>(
       stream: _transactionsStream,
       builder: (context, snapshot) {
+        if (snapshot.hasError) {
+          return Scaffold(
+            body: Center(
+              child: Padding(
+                padding: const EdgeInsets.all(24.0),
+                child: Column(
+                  mainAxisAlignment: MainAxisAlignment.center,
+                  children: [
+                    const Icon(Icons.error_outline, color: Colors.red, size: 48),
+                    const SizedBox(height: 16),
+                    Text('Connection error: ${snapshot.error}', textAlign: TextAlign.center),
+                    const SizedBox(height: 16),
+                    ElevatedButton(
+                      onPressed: () => setState(() {}),
+                      child: const Text('Retry'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+          );
+        }
+
         if (snapshot.connectionState == ConnectionState.waiting) {
           return const Scaffold(body: Center(child: CircularProgressIndicator()));
         }
@@ -1926,6 +1990,10 @@ ${dataReport.toString()}
 
         final filteredTransactions = _getFilteredTransactions(transactions);
         final availableCategories = _getAvailableCategories(transactions);
+
+        // DEBUG: See raw data count in your console
+        debugPrint('TOTAL TRANSACTIONS IN FIREBASE: ${transactions.length} | FILTERED RESULTS: ${filteredTransactions.length}');
+
         double totalExpenses = 0.0;
         double totalIncome = 0.0;
 
@@ -2231,13 +2299,14 @@ ${dataReport.toString()}
                 ),
               ),
               const SizedBox(height: 8),
-              _buildExpenseTrendChart(cardColor, textColor, isDarkMode),
+              _buildExpenseTrendChart(cardColor, textColor, isDarkMode, transactions),
               _buildAnalyticsInsightCard(
                 cardColor,
                 textColor,
                 categoryBudgets,
                 currencyCode,
                 isDarkMode,
+                transactions,
               ),
               Card(
                 margin: const EdgeInsets.all(16.0),
@@ -2271,6 +2340,7 @@ ${dataReport.toString()}
                           entry.value,
                           currencyCode,
                           isDarkMode,
+                          transactions,
                         );
                       }),
                     ],
@@ -2373,13 +2443,16 @@ ${dataReport.toString()}
                   decoration: InputDecoration(
                     hintText: 'Search by category, merchant, or amount...',
                     prefixIcon: const Icon(Icons.search_rounded),
-                    suffixIcon: _searchController.text.isEmpty
+                    suffixIcon: _transactionSearchQuery.isEmpty
                         ? null
                         : IconButton(
                             icon: const Icon(Icons.close_rounded),
                             tooltip: 'Clear search',
                             onPressed: () {
                               _searchController.clear();
+                              setState(() {
+                                _transactionSearchQuery = '';
+                              });
                               FocusScope.of(context).unfocus();
                             },
                           ),
@@ -2405,11 +2478,58 @@ ${dataReport.toString()}
                   ),
                 ),
               ),
-              ListView.builder(
-                shrinkWrap: true,
-                physics: const NeverScrollableScrollPhysics(),
-                itemCount: filteredTransactions.length,
-                itemBuilder: (context, index) {
+              if (transactions.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 40.0),
+                  child: Center(
+                    child: Column(
+                      children: [
+                        Icon(
+                          Icons.account_balance_wallet_outlined,
+                          size: 48,
+                          color: Theme.of(context).dividerColor,
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          'No transactions yet. Add your first spend!',
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              else if (filteredTransactions.isEmpty)
+                Padding(
+                  padding: const EdgeInsets.symmetric(vertical: 40.0),
+                  child: Center(
+                    child: Column(
+                      children: [
+                        Icon(
+                          Icons.search_off_rounded,
+                          size: 48,
+                          color: Theme.of(context).dividerColor,
+                        ),
+                        const SizedBox(height: 12),
+                        Text(
+                          'No matches for "$_transactionSearchQuery"',
+                          style: TextStyle(
+                            color: Theme.of(context).colorScheme.onSurfaceVariant,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                )
+              else
+                ListView.builder(
+                  shrinkWrap: true,
+                  physics: const NeverScrollableScrollPhysics(),
+                  itemCount: filteredTransactions.length,
+                  itemBuilder: (context, index) {
                   final tx = filteredTransactions[index];
                   final merchantName =
                       tx['merchant']?.toString() ??

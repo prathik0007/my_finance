@@ -93,11 +93,17 @@ class FirestoreService {
     final user = _auth.currentUser;
     if (user == null) return Stream.value([]);
 
+    // Remove orderBy here to avoid mandatory composite index requirement.
+    // We will sort the results locally in the stream map instead.
     return _transactionsRef
         .where('userId', isEqualTo: user.uid)
-        .orderBy('date', descending: true)
         .snapshots()
-        .map((snapshot) => snapshot.docs.map((doc) => doc.data()).toList());
+        .map((snapshot) {
+      final items = snapshot.docs.map((doc) => doc.data()).toList();
+      // Sort locally by date descending
+      items.sort((a, b) => b.date.compareTo(a.date));
+      return items;
+    });
   }
 
   // --- USER PROFILE / INCOME METHODS ---
